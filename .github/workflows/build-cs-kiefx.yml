@@ -1,0 +1,96 @@
+name: Build CommunityShaders (Jiaye 26.10.3 + KIEFX patch)
+
+# Запуск вручную: вкладка Actions -> этот workflow -> Run workflow.
+on:
+    workflow_dispatch:
+        inputs:
+            cache-key-suffix:
+                description: "Суффикс кэша (поменяй, чтобы сбросить кэш сборки)"
+                required: false
+                default: ""
+
+env:
+    # Полный SHA ревизии v1.9.0-pr70-845-g6b6747e01 из форка Jiaye
+    CS_REPO: jiayev/skyrim-community-shaders
+    CS_REF: 6b6747e01a31a09c07873df46df603b299de61a2
+
+jobs:
+    build:
+        name: Build CommunityShaders.dll
+        runs-on: windows-2025
+        timeout-minutes: 240
+        permissions:
+            contents: read
+        steps:
+            # Без этого Windows-runner превратит LF в CRLF, и патч не применится.
+            - name: Disable autocrlf
+              shell: bash
+              run: git config --global core.autocrlf false
+
+            - name: Checkout Jiaye fork
+              uses: actions/checkout@v6
+              with:
+                  repository: ${{ env.CS_REPO }}
+                  ref: ${{ env.CS_REF }}
+                  submodules: recursive
+                  persist-credentials: false
+
+            - name: Checkout patch repo
+              uses: actions/checkout@v6
+              with:
+                  path: _patch
+                  persist-credentials: false
+
+            - name: Apply KIEFX patch
+              shell: bash
+              run: |
+                  git apply --check _patch/patches/0001-kiefx-decoder-jiaye-26.10.3.patch
+                  git apply _patch/patches/0001-kiefx-decoder-jiaye-26.10.3.patch
+                  git diff --stat
+
+            # Те же шаги окружения, что в CI самого репозитория: CMake 4.2, VS 2026 Build Tools, vcpkg, кэш.
+            - name: Setup build environment
+              id: setup
+              uses: ./.github/actions/setup-build-environment
+              with:
+                  cache-key-suffix: "kiefx-dll${{ github.event.inputs.cache-key-suffix }}"
+                  cmake-preset: ALL
+                  build-dir: build/ALL
+
+            - name: Configure (DLL only)
+              shell: pwsh
+              run: |
+                  cmake -S . --preset=ALL -B build/ALL `
+                      -DBUILD_SHADER_TESTS=OFF `
+                      -DZIP_TO_DIST=OFF `
+                      -DAIO_ZIP_TO_DIST=OFF `
+                      -DAUTO_PLUGIN_DEPLOYMENT=OFF
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            - name: Build CommunityShaders target
+              shell: pwsh
+              run: |
+                  cmake --build build/ALL --config Release --target CommunityShaders --parallel
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            - name: Collect DLL
+              shell: pwsh
+              run: |
+                  New-Item -ItemType Directory -Force out | Out-Null
+                  $dll = Get-ChildItem -Path build -Recurse -Filter CommunityShaders.dll |
+                      Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                  if (-not $dll) { throw "CommunityShaders.dll не найден в build/" }
+                  Copy-Item $dll.FullName out/
+                  $pdb = Join-Path $dll.DirectoryName "CommunityShaders.pdb"
+                  if (Test-Path $pdb) { Copy-Item $pdb out/ }
+                  Get-FileHash out/CommunityShaders.dll -Algorithm SHA256 |
+                      ForEach-Object { "$($_.Hash)  CommunityShaders.dll" } |
+                      Set-Content out/SHA256.txt
+                  Get-ChildItem out | Format-Table Name, Length
+
+            - name: Upload DLL
+              uses: actions/upload-artifact@v7
+              with:
+                  name: CommunityShaders-Jiaye-26.10.3-KIEFX
+                  path: out/
+                  retention-days: 30
