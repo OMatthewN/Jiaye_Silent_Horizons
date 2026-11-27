@@ -70,6 +70,11 @@ jobs:
 
             - name: Configure (DLL only)
               shell: pwsh
+              env:
+                  # Пресет добавляет $penv{CXXFLAGS} в CMAKE_CXX_FLAGS. Свежий MSVC (VS 2026) выдаёт C4864
+                  # ("expected 'template' keyword") в SceneSettingsOverwrites.cpp, а проект собирается
+                  # с /WX. Отключаем только это предупреждение, исходники Jiaye не трогаем.
+                  CXXFLAGS: "/wd4864"
               run: |
                   cmake -S . --preset=ALL -B build/ALL `
                       -DBUILD_SHADER_TESTS=OFF `
