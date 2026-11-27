@@ -32,8 +32,19 @@ jobs:
               with:
                   repository: ${{ env.CS_REPO }}
                   ref: ${{ env.CS_REF }}
-                  submodules: recursive
                   persist-credentials: false
+
+            # В этой ревизии в дереве есть gitlink'и extern/Streamline и extern/dxvk без записи в
+            # .gitmodules, из-за чего `submodule update --recursive` падает (exit 128). Сборка их
+            # не использует, поэтому инициализируем только объявленные подмодули.
+            - name: Init declared submodules only
+              shell: bash
+              run: |
+                  git config --global core.longpaths true
+                  git submodule sync -- extern/CommonLibSSE-NG extern/Streamline-DX12 extern/FidelityFX-SDK extern/NRD
+                  git submodule update --init --force --depth=1 --recursive -- \
+                      extern/CommonLibSSE-NG extern/Streamline-DX12 extern/FidelityFX-SDK extern/NRD
+                  git submodule status
 
             - name: Checkout patch repo
               uses: actions/checkout@v6
