@@ -27,24 +27,24 @@ jobs:
               shell: bash
               run: git config --global core.autocrlf false
 
-            - name: Checkout Jiaye fork
-              uses: actions/checkout@v6
-              with:
-                  repository: ${{ env.CS_REPO }}
-                  ref: ${{ env.CS_REF }}
-                  persist-credentials: false
-
-            # В этой ревизии в дереве есть gitlink'и extern/Streamline и extern/dxvk без записи в
-            # .gitmodules, из-за чего `submodule update --recursive` падает (exit 128). Сборка их
-            # не использует, поэтому инициализируем только объявленные подмодули.
-            - name: Init declared submodules only
+            # actions/checkout здесь не используем: его служебная очистка запускает
+            # `git submodule foreach --recursive`, а в этой ревизии в дереве есть gitlink'и
+            # extern/Streamline и extern/dxvk без записи в .gitmodules - команда падает с кодом 128.
+            # Сборка этих путей не использует, поэтому клонируем вручную и поднимаем
+            # только объявленные подмодули.
+            - name: Checkout Jiaye fork (plain git)
               shell: bash
               run: |
                   git config --global core.longpaths true
-                  git submodule sync -- extern/CommonLibSSE-NG extern/Streamline-DX12 extern/FidelityFX-SDK extern/NRD
-                  git submodule update --init --force --depth=1 --recursive -- \
-                      extern/CommonLibSSE-NG extern/Streamline-DX12 extern/FidelityFX-SDK extern/NRD
-                  git submodule status
+                  git config --global --add safe.directory '*'
+                  git init .
+                  git remote add origin "https://github.com/${CS_REPO}.git"
+                  git fetch --depth=1 origin "${CS_REF}"
+                  git checkout --force FETCH_HEAD
+                  git log -1 --format='%H %s'
+                  SUBS="extern/CommonLibSSE-NG extern/Streamline-DX12 extern/FidelityFX-SDK extern/NRD"
+                  git submodule sync -- $SUBS
+                  git submodule update --init --force --depth=1 --recursive -- $SUBS
 
             - name: Checkout patch repo
               uses: actions/checkout@v6
