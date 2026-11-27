@@ -1,0 +1,133 @@
+diff --git a/src/Features/Effects11/ENBExtender.cpp b/src/Features/Effects11/ENBExtender.cpp
+index 9c3a7e938..1351aa2b3 100644
+--- a/src/Features/Effects11/ENBExtender.cpp
++++ b/src/Features/Effects11/ENBExtender.cpp
+@@ -4,11 +4,83 @@
+ #include <fstream>
+ #include <sstream>
+ #include <unordered_set>
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <Windows.h>
++#include <algorithm>
++#include <array>
++#include <cstring>
++#include <iterator>
+ 
+ #include "Features/Effects11/ShaderPatches.h"
+ 
+ namespace ENBExtender
+ {
++	// KIEFX resources in the supplied Silent Horizons 2 Universal Core use
++	// the 7-byte KIEFX\0\1 header followed by XOR-encrypted Effects11 text.
++	// Derive the 8-byte key from the common SH2 comment prefix, then verify
++	// that the key is embedded in the installed KiENBExtender.dll.
++	bool DecodeKIEFX(std::string& content, const std::filesystem::path& sourcePath)
++	{
++		static constexpr unsigned char kMagic[] = { 'K', 'I', 'E', 'F', 'X', 0x00, 0x01 };
++		static constexpr unsigned char kPlainPrefix[] = { '/', '/', '-', '-', '-', '-', '-', '-' };
++		if (content.size() < sizeof(kMagic) ||
++			std::memcmp(content.data(), kMagic, sizeof(kMagic)) != 0)
++			return true; // Not a KIEFX-wrapped file.
++
++		if (content.size() < sizeof(kMagic) + sizeof(kPlainPrefix)) {
++			logger::error("[ENBEXTENDER] KIEFX file is truncated: '{}'", sourcePath.string());
++			return false;
++		}
++
++		std::array<unsigned char, 8> key{};
++		for (size_t i = 0; i < key.size(); ++i)
++			key[i] = static_cast<unsigned char>(content[sizeof(kMagic) + i]) ^ kPlainPrefix[i];
++
++		HMODULE extender = ::GetModuleHandleW(L"KiENBExtender.dll");
++		if (!extender) {
++			logger::error("[ENBEXTENDER] KIEFX file '{}' requires loaded KiENBExtender.dll", sourcePath.string());
++			return false;
++		}
++
++		std::wstring modulePath(32768, L'\0');
++		DWORD pathLength = ::GetModuleFileNameW(extender, modulePath.data(), static_cast<DWORD>(modulePath.size()));
++		if (pathLength == 0 || pathLength >= modulePath.size()) {
++			logger::error("[ENBEXTENDER] Could not resolve KiENBExtender.dll path for KIEFX decoding");
++			return false;
++		}
++		modulePath.resize(pathLength);
++
++		std::ifstream extenderFile(std::filesystem::path(modulePath), std::ios::binary);
++		if (!extenderFile.is_open()) {
++			logger::error("[ENBEXTENDER] Could not read KiENBExtender.dll for KIEFX decoding");
++			return false;
++		}
++		std::vector<unsigned char> extenderImage;
++		for (std::istreambuf_iterator<char> it(extenderFile), end; it != end; ++it)
++			extenderImage.push_back(static_cast<unsigned char>(*it));
++
++		if (std::search(extenderImage.begin(), extenderImage.end(), key.begin(), key.end()) == extenderImage.end()) {
++			logger::error("[ENBEXTENDER] KIEFX key was not found in KiENBExtender.dll (file: '{}')", sourcePath.string());
++			return false;
++		}
++
++		std::string decoded(content.size() - sizeof(kMagic), '\0');
++		for (size_t i = 0; i < decoded.size(); ++i)
++			decoded[i] = static_cast<char>(static_cast<unsigned char>(content[sizeof(kMagic) + i]) ^ key[i % key.size()]);
++
++		if (decoded.size() < sizeof(kPlainPrefix) ||
++			std::memcmp(decoded.data(), kPlainPrefix, sizeof(kPlainPrefix)) != 0) {
++			logger::error("[ENBEXTENDER] KIEFX prefix validation failed for '{}'", sourcePath.string());
++			return false;
++		}
++
++		content.swap(decoded);
++		logger::debug("[ENBEXTENDER] Decoded KIEFX Effects11 source: '{}'", sourcePath.string());
++		return true;
++	}
++
+ 	static bool IsTruthy(const std::string& s)
+ 	{
+ 		return !s.empty() && s != "0" && s != "false";
+@@ -1100,6 +1172,8 @@ namespace ENBExtender
+ 		std::string content(static_cast<size_t>(size), '\0');
+ 		if (!file.read(content.data(), size))
+ 			return "";
++		if (!DecodeKIEFX(content, fullPath))
++			return "";
+ 
+ 		Util::ShaderPatches::Apply(fullPath.filename().string().c_str(), content);
+ 		ConvertExtenderSyntax(content, basePath, uiDefines, iniPath, iniSection);
+@@ -1170,6 +1244,8 @@ namespace ENBExtender
+ 		std::string content(static_cast<size_t>(size), '\0');
+ 		if (!file.read(content.data(), size))
+ 			return E_FAIL;
++		if (!DecodeKIEFX(content, fullPath))
++			return E_FAIL;
+ 
+ 		Util::ShaderPatches::Apply(pFileName, content);
+ 		ConvertExtenderSyntax(content, basePath, uiDefines, iniPath, iniSection);
+diff --git a/src/Features/Effects11/ENBExtender.h b/src/Features/Effects11/ENBExtender.h
+index ac85814ca..b24f3017c 100644
+--- a/src/Features/Effects11/ENBExtender.h
++++ b/src/Features/Effects11/ENBExtender.h
+@@ -12,6 +12,7 @@
+ namespace ENBExtender
+ {
+ 	// Shared helpers
++	bool DecodeKIEFX(std::string& content, const std::filesystem::path& sourcePath = {});
+ 	int SafeStoi(const std::string& s, int fallback = 0);
+ 	float SafeStof(const std::string& s, float fallback = 0.0f);
+ 
+diff --git a/src/Features/Effects11/Effects/Effect.cpp b/src/Features/Effects11/Effects/Effect.cpp
+index 876e1fd78..a17ee2191 100644
+--- a/src/Features/Effects11/Effects/Effect.cpp
++++ b/src/Features/Effects11/Effects/Effect.cpp
+@@ -348,6 +348,10 @@ bool Effect::LoadFXFile()
+ 		return false;
+ 	}
+ 	mainFile.close();
++	if (!ENBExtender::DecodeKIEFX(sourceCode, filePath)) {
++		errors.push_back("Failed to decode KIEFX effect file: " + filePath.string());
++		return false;
++	}
+ 
+ 	auto enbseriesPath = filePath.parent_path();
+ 	auto iniFilePath = enbseriesPath / (GetName() + ".ini");
